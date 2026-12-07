@@ -12,7 +12,7 @@ const PORT = Number(process.env.PORT) || 3000;
 // Оплата після того, як адмін натиснув «Прийняти» (переказ на картку + скрін)
 const POST_PRICE = Number(process.env.POST_PRICE || process.env.AD_PRICE) || 200; // подача оголошення, грн
 const SEARCH_PRICE = Number(process.env.SEARCH_PRICE) || 100; // пошук житла, грн
-const PAY_CARD = (process.env.PAY_CARD || "4874 0700 3222 8486").trim();
+const PAY_CARD = (process.env.PAY_CARD || "4441 1111 5339 9617").trim();
 const PAY_RECIPIENT = (process.env.PAY_RECIPIENT || "").trim();
 // Папка для бази (заявки та опубліковані оголошення). На Render підключіть Disk і вкажіть його шлях
 const DATA_DIR = process.env.DATA_DIR || "./data";
