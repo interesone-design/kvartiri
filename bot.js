@@ -20,8 +20,6 @@ const DATA_DIR = process.env.DATA_DIR || "./data";
 // channel_binding=require з рядка Neon призначений для psql; драйвер pg його не підтримує, тому прибираємо
 const DATABASE_URL = (process.env.DATABASE_URL || "").trim().replace(/([?&])channel_binding=[^&]*&?/, "$1").replace(/[?&]$/, "");
 const SEARCH_PAGE = 3; // скільки оголошень показувати за раз
-// Канал, куди адмін виставляє оголошення кнопкою «Виставити в канал» (@username або -100…). Бот має бути адміном каналу
-const CHANNEL_ID = (process.env.CHANNEL_ID || "").trim();
 // На Render змінна RENDER_EXTERNAL_URL підставляється автоматично
 const PUBLIC_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || "").replace(/\/+$/, "");
 const MAX_PHOTOS = 10;
@@ -371,35 +369,8 @@ function formatCriteria(c) {
   return lines.join("\n");
 }
 
-const menuKb = (admin = false) => {
-  const kb = new InlineKeyboard().text("📝 Подати оголошення", "begin").row().text("🔎 Шукати житло", "search");
-  if (admin && CHANNEL_ID) kb.row().text("📢 Виставити в канал (адмін)", "begin_admin");
-  return kb;
-};
-
-// Чи є користувач учасником адмін-чату (тоді він може виставляти оголошення в канал без оплати)
-async function isAdmin(api, userId) {
-  if (!ADMIN_CHAT_ID || !CHANNEL_ID) return false;
-  try {
-    const m = await api.getChatMember(ADMIN_CHAT_ID, userId);
-    return ["creator", "administrator", "member"].includes(m.status);
-  } catch {
-    return false;
-  }
-}
-const menuFor = async (ctx) => menuKb(await isAdmin(ctx.api, ctx.from.id));
-
-// Публікація оголошення в канал: фото (до 10) + текст
-async function publishToChannel(api, req) {
-  const photos = (req.photos || []).slice(0, MAX_PHOTOS);
-  if (photos.length === 1) await api.sendPhoto(CHANNEL_ID, photos[0]);
-  else if (photos.length > 1) {
-    await api.sendMediaGroup(CHANNEL_ID, photos.map((f) => ({ type: "photo", media: f })));
-  }
-  await api.sendMessage(CHANNEL_ID, `🏷 <b>№${req.id}</b>\n${formatListing(req.d, 0, { showPhotos: false })}`, {
-    parse_mode: "HTML",
-  });
-}
+const menuKb = () =>
+  new InlineKeyboard().text("📝 Подати оголошення", "begin").row().text("🔎 Шукати житло", "search");
 
 /* ============ Показ кроків ============ */
 async function clearKb(ctx, ids) {
@@ -481,12 +452,11 @@ async function showSummary(ctx, state) {
   state.lastMsgId = m.message_id;
 }
 
-async function startFlow(ctx, mode = "post", { admin = false } = {}) {
+async function startFlow(ctx, mode = "post") {
   const old = sessions.get(ctx.from.id);
   if (old) clearTimeout(old.photoTimer);
   const state = {
     mode, // "post" — подача оголошення, "search" — пошук житла
-    admin, // адмін виставляє оголошення прямо в канал
     steps: mode === "search" ? SEARCH_STEPS : STEPS,
     i: 0,
     d: {},
@@ -508,7 +478,7 @@ async function cancelFlow(ctx, state) {
   if (state.replyKb) await dropReplyKb(ctx, state);
   sessions.delete(ctx.from.id);
   await ctx.reply("❌ Заповнення скасовано. Щоб почати знову — натисніть кнопку нижче.", {
-    reply_markup: await menuFor(ctx),
+    reply_markup: menuKb(),
   });
 }
 
@@ -551,7 +521,7 @@ priv.command("start", async (ctx) => {
       "📝 Подати оголошення — поставлю кілька простих запитань, це займе 2–3 хвилини.\n" +
       "🔎 Шукати житло — оберете параметри, а я підберу оголошення.\n\n" +
       "Після перевірки адміністратором ми зв’яжемося з вами.\n\nЩо робимо?",
-    { reply_markup: await menuFor(ctx) }
+    { reply_markup: menuKb() }
   );
 });
 
@@ -570,13 +540,6 @@ bot.callbackQuery(["begin", "restart"], async (ctx) => {
   // «Заповнити заново» лишає той самий режим (оголошення / пошук)
   const mode = ctx.callbackQuery.data === "restart" ? getState(ctx)?.mode || "post" : "post";
   await startFlow(ctx, mode);
-});
-
-bot.callbackQuery("begin_admin", async (ctx) => {
-  if (!(await isAdmin(ctx.api, ctx.from.id))) return ctx.answerCallbackQuery();
-  await ctx.answerCallbackQuery();
-  await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(() => {});
-  await startFlow(ctx, "post", { admin: true });
 });
 
 bot.callbackQuery("search", async (ctx) => {
@@ -810,7 +773,6 @@ async function sendToAdmin(api, user, id, d, photos, mode = "post") {
     .text("❌ Відхилити", `a:no:${id}:${user.id}`)
     .row()
     .text("💬 Відповісти", `a:re:${id}:${user.id}`);
-  if (mode === "post" && CHANNEL_ID) kb.row().text("📢 Виставити в канал", `a:pub:${id}:${user.id}`);
 
   const body =
     mode === "search"
@@ -826,45 +788,6 @@ bot.callbackQuery("submit", async (ctx) => {
   if (!ADMIN_CHAT_ID) {
     return ctx.answerCallbackQuery({ text: "Бот ще не налаштований. Спробуйте пізніше.", show_alert: true });
   }
-  // Адмін виставляє оголошення прямо в канал: без оплати й без «Прийняти»
-  if (state.mode === "post" && state.admin && (await isAdmin(ctx.api, ctx.from.id))) {
-    state.submitting = true;
-    const aid = genId();
-    const req = {
-      id: aid,
-      kind: "post",
-      userId: ctx.from.id,
-      username: ctx.from.username || null,
-      d: buildData(state),
-      photos: state.photos,
-      status: "paid", // опубліковане — доступне в пошуку
-      paidAt: Date.now(),
-      adminPosted: true,
-      createdAt: Date.now(),
-    };
-    try {
-      await publishToChannel(ctx.api, req);
-    } catch (e) {
-      console.error("publishToChannel:", e.message);
-      state.submitting = false;
-      return ctx.answerCallbackQuery({
-        text: "Не вдалося виставити в канал. Перевірте, що бот — адміністратор каналу.",
-        show_alert: true,
-      });
-    }
-    req.channelPosted = true;
-    db.requests[aid] = req;
-    saveDb();
-    await ctx.answerCallbackQuery();
-    await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(() => {});
-    clearTimeout(state.photoTimer);
-    sessions.delete(ctx.from.id);
-    await ctx.api
-      .sendMessage(ADMIN_CHAT_ID, `📢 ${esc(adminName(ctx.from))} виставив оголошення #${aid} у канал.`, { parse_mode: "HTML" })
-      .catch(() => {});
-    return ctx.reply(`✅ Оголошення №${aid} виставлено в канал.`, { reply_markup: await menuFor(ctx) });
-  }
-
   const last = lastSubmit.get(ctx.from.id) || 0;
   if (Date.now() - last < COOLDOWN_MS) {
     return ctx.answerCallbackQuery({
@@ -905,7 +828,7 @@ bot.callbackQuery("submit", async (ctx) => {
     state.mode === "search"
       ? `✅ Дякуємо! Ваш запит №${id} надіслано на розгляд.\nМи зв’яжемося з вами найближчим часом.`
       : `✅ Дякуємо! Ваше оголошення №${id} надіслано на розгляд.\nМи зв’яжемося з вами найближчим часом.`,
-    { reply_markup: await menuFor(ctx) }
+    { reply_markup: menuKb() }
   );
 });
 
@@ -1001,18 +924,16 @@ async function safeSend(api, userId, text) {
 
 const adminName = (u) => short([u.first_name, u.last_name].filter(Boolean).join(" ") || u.username || "адмін");
 
-function statusKb(label, name, id, uid, pub = false) {
-  const kb = new InlineKeyboard()
+function statusKb(label, name, id, uid) {
+  return new InlineKeyboard()
     .text(`${label} · ${name}`, "noop")
     .row()
     .text("💬 Відповісти", `a:re:${id}:${uid}`);
-  if (pub && CHANNEL_ID && !db.requests[id]?.channelPosted) kb.row().text("📢 Виставити в канал", `a:pub:${id}:${uid}`);
-  return kb;
 }
 
 bot.callbackQuery("noop", (ctx) => ctx.answerCallbackQuery());
 
-bot.callbackQuery(/^a:(ok|no|re|pd|pub):(\w+):(\d+)$/, async (ctx) => {
+bot.callbackQuery(/^a:(ok|no|re|pd):(\w+):(\d+)$/, async (ctx) => {
   if (!ADMIN_CHAT_ID || ctx.chat?.id !== ADMIN_CHAT_ID) return ctx.answerCallbackQuery();
   const [, act, id, uid] = ctx.match;
   const userId = Number(uid);
@@ -1033,34 +954,6 @@ bot.callbackQuery(/^a:(ok|no|re|pd|pub):(\w+):(\d+)$/, async (ctx) => {
     return;
   }
 
-  // pub: адмін виставляє оголошення в канал
-  if (act === "pub") {
-    const req = db.requests[id];
-    if (!CHANNEL_ID) return ctx.answerCallbackQuery({ text: "Канал не налаштовано (CHANNEL_ID)", show_alert: true });
-    if (!req || req.kind !== "post" || !req.d) {
-      return ctx.answerCallbackQuery({ text: "Дані цього оголошення недоступні", show_alert: true });
-    }
-    if (req.channelPosted) return ctx.answerCallbackQuery({ text: "Вже виставлено в канал", show_alert: true });
-    req.channelPosted = true; // ставимо до відправки, щоб подвійний клік не продублював пост
-    try {
-      await publishToChannel(ctx.api, req);
-    } catch (e) {
-      req.channelPosted = false;
-      console.error("publishToChannel:", e.message);
-      return ctx.answerCallbackQuery({
-        text: "Не вдалося виставити в канал. Перевірте, що бот — адміністратор каналу.",
-        show_alert: true,
-      });
-    }
-    saveDb();
-    await ctx.answerCallbackQuery({ text: "Виставлено в канал" });
-    const rows = (msg.reply_markup?.inline_keyboard || []).map((row) =>
-      row.map((b) => (b.callback_data?.startsWith("a:pub:") ? { text: `📢 Виставлено · ${adminName(ctx.from)}`, callback_data: "noop" } : b))
-    );
-    await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: rows } }).catch(() => {});
-    return;
-  }
-
   // pd: адмін підтвердив, що гроші надійшли
   if (act === "pd") {
     const firstPd = msg.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data || "";
@@ -1072,7 +965,7 @@ bot.callbackQuery(/^a:(ok|no|re|pd|pub):(\w+):(\d+)$/, async (ctx) => {
     req.paidAt = Date.now();
     saveDb();
     await ctx.answerCallbackQuery({ text: "Оплату підтверджено" });
-    await ctx.editMessageReplyMarkup({ reply_markup: statusKb("✅ Оплачено", adminName(ctx.from), id, userId, req.kind === "post") });
+    await ctx.editMessageReplyMarkup({ reply_markup: statusKb("✅ Оплачено", adminName(ctx.from), id, userId) });
     if (req.kind === "search") {
       await safeSend(ctx.api, userId, `✅ Оплату підтверджено, дякуємо! Ось що я знайшов за вашим запитом №${esc(id)}:`);
       try {
@@ -1104,7 +997,7 @@ bot.callbackQuery(/^a:(ok|no|re|pd|pub):(\w+):(\d+)$/, async (ctx) => {
 
   if (act === "ok") {
     await ctx.answerCallbackQuery({ text: "Прийнято" });
-    await ctx.editMessageReplyMarkup({ reply_markup: statusKb("✅ Прийнято", adminName(ctx.from), id, userId, db.requests[id]?.kind === "post") });
+    await ctx.editMessageReplyMarkup({ reply_markup: statusKb("✅ Прийнято", adminName(ctx.from), id, userId) });
     // запам'ятовуємо, що заявка прийнята й чекає оплати (заявки, створені до цього оновлення, теж підхоплюються)
     let req = db.requests[id];
     if (!req) req = db.requests[id] = { id, kind: "post", userId, d: null, photos: [], createdAt: Date.now() };
