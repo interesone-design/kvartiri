@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import express from "express";
+import pg from "pg";
 import { Bot, InlineKeyboard, Keyboard, webhookCallback } from "grammy";
 
 /* ============ Налаштування ============ */
@@ -15,6 +16,8 @@ const PAY_CARD = (process.env.PAY_CARD || "").trim();
 const PAY_RECIPIENT = (process.env.PAY_RECIPIENT || "").trim();
 // Папка для бази (заявки та опубліковані оголошення). На Render підключіть Disk і вкажіть його шлях
 const DATA_DIR = process.env.DATA_DIR || "./data";
+// Рядок підключення до безкоштовного Postgres (Neon / Supabase). Якщо задано — файл не використовується
+const DATABASE_URL = (process.env.DATABASE_URL || "").trim();
 const SEARCH_PAGE = 3; // скільки оголошень показувати за раз
 // На Render змінна RENDER_EXTERNAL_URL підставляється автоматично
 const PUBLIC_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || "").replace(/\/+$/, "");
@@ -28,6 +31,9 @@ if (!BOT_TOKEN) {
 }
 if (!ADMIN_CHAT_ID) {
   console.warn("⚠️ ADMIN_CHAT_ID не задано: заявки не зможуть надійти адміну. Дізнайтесь ID командою /chatid");
+}
+if (!DATABASE_URL) {
+  console.warn("⚠️ DATABASE_URL не задано: база зберігається у файлі й на Render стирається при деплої.");
 }
 if (!PAY_CARD) {
   console.warn("⚠️ PAY_CARD не задано: після «Прийняти» люди не побачать реквізити для оплати.");
@@ -44,19 +50,50 @@ const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replac
 const fmtNum = (n) => Number(n).toLocaleString("uk-UA", { maximumFractionDigits: 2 });
 const short = (s, n = 24) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
 
-/* ============ База (JSON-файл) ============ */
+/* ============ База ============ */
 // requests[id] = { id, kind: "post"|"search", userId, username, d, photos, status, createdAt }
 // status: new → accepted (адмін прийняв, чекаємо оплату) → paid; або rejected
 // Оголошення (kind "post") зі статусом "paid" — опубліковані й доступні в пошуку.
+//
+// Зберігання: якщо задано DATABASE_URL — безкоштовний Postgres (Neon / Supabase), дані переживають деплої.
+// Якщо ні — JSON-файл у DATA_DIR (на Render без диска він стирається при кожному деплої).
 const DB_FILE = path.join(DATA_DIR, "db.json");
 let db = { requests: {} };
-try {
-  db = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
+let pool = null;
+let writeChain = Promise.resolve();
+
+async function loadDb() {
+  if (DATABASE_URL) {
+    pool = new pg.Pool({ connectionString: DATABASE_URL, ssl: { rejectUnauthorized: false }, max: 3 });
+    pool.on("error", (e) => console.error("pg pool:", e.message));
+    await pool.query("CREATE TABLE IF NOT EXISTS kv (key text PRIMARY KEY, value jsonb NOT NULL)");
+    const r = await pool.query("SELECT value FROM kv WHERE key = 'db'");
+    if (r.rows[0]) db = r.rows[0].value;
+    console.log(`✅ База підключена (Postgres), заявок: ${Object.keys(db.requests || {}).length}`);
+  } else {
+    try {
+      db = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
+    } catch {
+      /* файлу ще немає — починаємо з порожньої бази */
+    }
+  }
   if (!db.requests) db.requests = {};
-} catch {
-  /* файлу ще немає — починаємо з порожньої бази */
 }
+
 function saveDb() {
+  if (pool) {
+    // записи йдуть по черзі, щоб старіший знімок не перезаписав новіший
+    const snapshot = JSON.stringify(db);
+    writeChain = writeChain
+      .then(() =>
+        pool.query(
+          "INSERT INTO kv (key, value) VALUES ('db', $1::jsonb) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+          [snapshot]
+        )
+      )
+      .catch((e) => console.error("saveDb (postgres):", e.message));
+    return;
+  }
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     const tmp = DB_FILE + ".tmp";
@@ -1050,6 +1087,7 @@ bot.catch((err) => {
 
 /* ============ Запуск ============ */
 async function main() {
+  await loadDb();
   await bot.init();
   await bot.api.setMyCommands([
     { command: "start", description: "Почати" },
