@@ -6,6 +6,10 @@ import { Bot, InlineKeyboard, Keyboard, webhookCallback } from "grammy";
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID ? Number(process.env.ADMIN_CHAT_ID) : null;
 const PORT = Number(process.env.PORT) || 3000;
+// Оплата після прийняття оголошення адміном
+const AD_PRICE = Number(process.env.AD_PRICE) || 300; // грн
+const PAY_CARD = (process.env.PAY_CARD || "").trim();
+const PAY_RECIPIENT = (process.env.PAY_RECIPIENT || "").trim();
 // На Render змінна RENDER_EXTERNAL_URL підставляється автоматично
 const PUBLIC_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || "").replace(/\/+$/, "");
 const MAX_PHOTOS = 10;
@@ -501,9 +505,47 @@ priv.on("message:contact", async (ctx) => {
   await withLock(state, () => advance(ctx, state, step.key, phone));
 });
 
+/* ============ Скрін оплати ============ */
+const payAwait = new Map(); // userId -> номер оголошення, за яке чекаємо оплату
+
+async function forwardReceipt(ctx, kind, fileId) {
+  if (!ADMIN_CHAT_ID) return ctx.reply("Щоб подати оголошення, натисніть /start");
+  const u = ctx.from;
+  const id = payAwait.get(u.id);
+  const name = [u.first_name, u.last_name].filter(Boolean).join(" ") || "Користувач";
+  const caption =
+    `🧾 <b>Скрін оплати${id ? ` · оголошення #${esc(id)}` : ""}</b>\n` +
+    `👤 <a href="tg://user?id=${u.id}">${esc(name)}</a>${u.username ? ` (@${esc(u.username)})` : ""} · ID <code>${u.id}</code>` +
+    `\n💳 Очікується ${fmtNum(AD_PRICE)} грн`;
+  const opts = {
+    caption,
+    parse_mode: "HTML",
+    reply_markup: new InlineKeyboard().text("💬 Відповісти", `a:re:${id || "0"}:${u.id}`),
+  };
+  try {
+    if (kind === "photo") await ctx.api.sendPhoto(ADMIN_CHAT_ID, fileId, opts);
+    else await ctx.api.sendDocument(ADMIN_CHAT_ID, fileId, opts);
+    await ctx.reply("✅ Скрін отримано. Адміністратор перевірить оплату й напише вам.");
+  } catch (e) {
+    console.error("forwardReceipt:", e.message);
+    await ctx.reply("Не вдалося надіслати скрін. Спробуйте ще раз трохи пізніше.");
+  }
+}
+
+priv.on("message:document", async (ctx) => {
+  if (getState(ctx)) return ctx.reply("Спочатку завершіть заповнення анкети або натисніть /cancel.");
+  const doc = ctx.msg.document;
+  const okType = doc.mime_type === "application/pdf" || (doc.mime_type || "").startsWith("image/");
+  if (!okType) return ctx.reply("Надішліть скріншот переказу (фото) або PDF-файл.");
+  return forwardReceipt(ctx, "document", doc.file_id);
+});
+
 priv.on("message:photo", async (ctx) => {
   const state = getState(ctx);
-  if (!state) return ctx.reply("Щоб подати оголошення, натисніть /start");
+  if (!state) {
+    const sizes = ctx.msg.photo;
+    return forwardReceipt(ctx, "photo", sizes[sizes.length - 1].file_id);
+  }
   const step = STEPS[state.i];
   if (!step || step.kind !== "photos") {
     return ctx.reply("Фото знадобляться на кроці «Фото». Поки що дайте відповідь на поточне питання 🙂");
@@ -653,11 +695,14 @@ bot.callbackQuery(/^a:(ok|no|re):(\w+):(\d+)$/, async (ctx) => {
   if (act === "ok") {
     await ctx.answerCallbackQuery({ text: "Прийнято" });
     await ctx.editMessageReplyMarkup({ reply_markup: statusKb("✅ Прийнято", adminName(ctx.from), id, userId) });
-    const ok = await safeSend(
-      ctx.api,
-      userId,
-      `✅ Ваше оголошення №${esc(id)} прийнято. Ми зв’яжемося з вами найближчим часом.`
-    );
+    const payText = PAY_CARD
+      ? `\n\n💳 Для публікації оплатіть <b>${fmtNum(AD_PRICE)} грн</b> на картку:\n<code>${esc(PAY_CARD)}</code>` +
+        (PAY_RECIPIENT ? `\nОтримувач: ${esc(PAY_RECIPIENT)}` : "") +
+        `\nУ призначенні платежу вкажіть: <code>${esc(id)}</code>` +
+        `\n\n📸 Після оплати надішліть сюди <b>скріншот переказу</b> — і все.`
+      : "\n\nМи зв’яжемося з вами найближчим часом.";
+    const ok = await safeSend(ctx.api, userId, `✅ Ваше оголошення №${esc(id)} прийнято.${payText}`);
+    if (ok && PAY_CARD) payAwait.set(userId, id);
     if (!ok) {
       await ctx.api.sendMessage(ADMIN_CHAT_ID, "⚠️ Не вдалося повідомити користувача (можливо, він заблокував бота).", {
         reply_parameters: { message_id: msg.message_id },
