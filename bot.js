@@ -17,7 +17,8 @@ const PAY_RECIPIENT = (process.env.PAY_RECIPIENT || "").trim();
 // Папка для бази (заявки та опубліковані оголошення). На Render підключіть Disk і вкажіть його шлях
 const DATA_DIR = process.env.DATA_DIR || "./data";
 // Рядок підключення до безкоштовного Postgres (Neon / Supabase). Якщо задано — файл не використовується
-const DATABASE_URL = (process.env.DATABASE_URL || "").trim();
+// channel_binding=require з рядка Neon призначений для psql; драйвер pg його не підтримує, тому прибираємо
+const DATABASE_URL = (process.env.DATABASE_URL || "").trim().replace(/([?&])channel_binding=[^&]*&?/, "$1").replace(/[?&]$/, "");
 const SEARCH_PAGE = 3; // скільки оголошень показувати за раз
 // На Render змінна RENDER_EXTERNAL_URL підставляється автоматично
 const PUBLIC_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || "").replace(/\/+$/, "");
