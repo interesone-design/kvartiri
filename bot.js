@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import express from "express";
 import { Bot, InlineKeyboard, Keyboard, webhookCallback } from "grammy";
 
@@ -6,10 +8,14 @@ import { Bot, InlineKeyboard, Keyboard, webhookCallback } from "grammy";
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID ? Number(process.env.ADMIN_CHAT_ID) : null;
 const PORT = Number(process.env.PORT) || 3000;
-// Оплата після прийняття оголошення адміном
-const AD_PRICE = Number(process.env.AD_PRICE) || 300; // грн
+// Оплата після того, як адмін натиснув «Прийняти» (переказ на картку + скрін)
+const POST_PRICE = Number(process.env.POST_PRICE || process.env.AD_PRICE) || 200; // подача оголошення, грн
+const SEARCH_PRICE = Number(process.env.SEARCH_PRICE) || 100; // пошук житла, грн
 const PAY_CARD = (process.env.PAY_CARD || "").trim();
 const PAY_RECIPIENT = (process.env.PAY_RECIPIENT || "").trim();
+// Папка для бази (заявки та опубліковані оголошення). На Render підключіть Disk і вкажіть його шлях
+const DATA_DIR = process.env.DATA_DIR || "./data";
+const SEARCH_PAGE = 3; // скільки оголошень показувати за раз
 // На Render змінна RENDER_EXTERNAL_URL підставляється автоматично
 const PUBLIC_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || "").replace(/\/+$/, "");
 const MAX_PHOTOS = 10;
@@ -23,6 +29,9 @@ if (!BOT_TOKEN) {
 if (!ADMIN_CHAT_ID) {
   console.warn("⚠️ ADMIN_CHAT_ID не задано: заявки не зможуть надійти адміну. Дізнайтесь ID командою /chatid");
 }
+if (!PAY_CARD) {
+  console.warn("⚠️ PAY_CARD не задано: після «Прийняти» люди не побачать реквізити для оплати.");
+}
 
 const SECRET =
   process.env.WEBHOOK_SECRET ||
@@ -34,7 +43,41 @@ const bot = new Bot(BOT_TOKEN);
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const fmtNum = (n) => Number(n).toLocaleString("uk-UA", { maximumFractionDigits: 2 });
 const short = (s, n = 24) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
-const genId = () => crypto.randomBytes(3).toString("hex").toUpperCase();
+
+/* ============ База (JSON-файл) ============ */
+// requests[id] = { id, kind: "post"|"search", userId, username, d, photos, status, createdAt }
+// status: new → accepted (адмін прийняв, чекаємо оплату) → paid; або rejected
+// Оголошення (kind "post") зі статусом "paid" — опубліковані й доступні в пошуку.
+const DB_FILE = path.join(DATA_DIR, "db.json");
+let db = { requests: {} };
+try {
+  db = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
+  if (!db.requests) db.requests = {};
+} catch {
+  /* файлу ще немає — починаємо з порожньої бази */
+}
+function saveDb() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const tmp = DB_FILE + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(db));
+    fs.renameSync(tmp, DB_FILE);
+  } catch (e) {
+    console.error("saveDb:", e.message);
+  }
+}
+const genId = () => {
+  let id;
+  do id = crypto.randomBytes(3).toString("hex").toUpperCase();
+  while (db.requests[id]);
+  return id;
+};
+const priceOf = (kind) => (kind === "search" ? SEARCH_PRICE : POST_PRICE);
+// Остання прийнята заявка користувача, за яку ще чекаємо оплату
+const awaitingPayment = (userId) =>
+  Object.values(db.requests)
+    .filter((r) => r.userId === userId && r.status === "accepted")
+    .sort((a, b) => (b.acceptedAt || 0) - (a.acceptedAt || 0))[0] || null;
 
 const BTN_BACK = "⬅️ Назад";
 const BTN_CANCEL = "❌ Скасувати";
@@ -141,22 +184,79 @@ const STEPS = [
   },
 ];
 
+/* ============ Кроки пошуку ============ */
+const SEARCH_STEPS = [
+  {
+    key: "dealType",
+    kind: "choice",
+    q: "🔎 Що ви шукаєте?",
+    options: { rent: "🏠 Оренда", sale: "💰 Купівля" },
+    perRow: 1,
+  },
+  {
+    key: "propType",
+    kind: "choice",
+    q: "Який тип нерухомості?",
+    options: { any: "🔍 Будь-який", ...L.propType },
+    perRow: 2,
+  },
+  {
+    key: "city",
+    kind: "text",
+    q: "📍 У якому місті шукаєте?",
+    min: 2,
+    max: 60,
+  },
+  {
+    key: "rooms",
+    kind: "choice",
+    when: (d) => ["any", "flat", "house"].includes(d.propType),
+    skippable: true,
+    q: "🛏 Скільки кімнат? Або натисніть «Пропустити» — покажу будь-які.",
+    options: L.rooms,
+    perRow: 5,
+  },
+  {
+    key: "priceMax",
+    kind: "number",
+    skippable: true,
+    q: (d) =>
+      d.dealType === "rent"
+        ? "💵 Максимальна ціна оренди за місяць? Введіть число або натисніть «Пропустити»."
+        : "💵 Максимальна ціна? Введіть число або натисніть «Пропустити».",
+    max: 10_000_000_000,
+  },
+  {
+    key: "currency",
+    kind: "choice",
+    when: (d) => d.priceMax !== undefined,
+    q: "💱 У якій валюті ця ціна?",
+    options: L.currency,
+    perRow: 3,
+  },
+  {
+    key: "contact",
+    kind: "contact",
+    q: "📞 Як з вами зв’язатися? Натисніть кнопку нижче, щоб поділитися номером, або напишіть номер телефону чи @username.",
+  },
+];
+
 const active = (step, d) => !step.when || step.when(d);
 const qText = (step, d) => (typeof step.q === "function" ? step.q(d) : step.q);
 
 function findNext(state, from) {
-  for (let i = from + 1; i < STEPS.length; i++) if (active(STEPS[i], state.d)) return i;
-  return STEPS.length;
+  for (let i = from + 1; i < state.steps.length; i++) if (active(state.steps[i], state.d)) return i;
+  return state.steps.length;
 }
 function findPrev(state, from) {
-  for (let i = from - 1; i >= 0; i--) if (active(STEPS[i], state.d)) return i;
+  for (let i = from - 1; i >= 0; i--) if (active(state.steps[i], state.d)) return i;
   return -1;
 }
 function progress(state) {
   let n = 0;
   let total = 0;
-  for (let i = 0; i < STEPS.length; i++) {
-    if (!active(STEPS[i], state.d)) continue;
+  for (let i = 0; i < state.steps.length; i++) {
+    if (!active(state.steps[i], state.d)) continue;
     total++;
     if (i <= state.i) n++;
   }
@@ -164,7 +264,7 @@ function progress(state) {
 }
 function buildData(state) {
   const out = {};
-  for (const step of STEPS) {
+  for (const step of state.steps) {
     if (step.kind === "photos") continue;
     if (active(step, state.d) && state.d[step.key] !== undefined) out[step.key] = state.d[step.key];
   }
@@ -174,6 +274,7 @@ function buildData(state) {
 /* ============ Сесії ============ */
 const sessions = new Map();
 const lastSubmit = new Map();
+const searchCache = new Map(); // userId -> { ids, shown, touched } — результати пошуку для «Показати ще»
 
 setInterval(() => {
   const now = Date.now();
@@ -182,6 +283,9 @@ setInterval(() => {
       clearTimeout(s.photoTimer);
       sessions.delete(uid);
     }
+  }
+  for (const [uid, r] of searchCache) {
+    if (now - r.touched > SESSION_TTL_MS) searchCache.delete(uid);
   }
 }, 30 * 60 * 1000).unref();
 
@@ -201,7 +305,7 @@ async function withLock(state, fn) {
 }
 
 /* ============ Форматування оголошення ============ */
-function formatListing(d, photosCount) {
+function formatListing(d, photosCount, { showPhotos = true } = {}) {
   const lines = [];
   lines.push(`${L.dealType[d.dealType]} · ${L.propType[d.propType]}`);
   lines.push(`📍 <b>${esc(d.city)}</b>, ${esc(d.address)}`);
@@ -211,9 +315,24 @@ function formatListing(d, photosCount) {
   lines.push(`💵 Ціна: <b>${fmtNum(d.price)} ${SYM[d.currency]}${d.dealType === "rent" ? " / міс" : ""}</b>`);
   if (d.description) lines.push(`\n📝 ${esc(d.description)}`);
   lines.push(`\n📞 Контакт: ${esc(d.contact)}`);
-  lines.push(`📷 Фото: ${photosCount || "немає"}`);
+  if (showPhotos) lines.push(`📷 Фото: ${photosCount || "немає"}`);
   return lines.join("\n");
 }
+
+// Параметри пошуку (для заявки на пошук)
+function formatCriteria(c) {
+  const lines = [
+    `${c.dealType === "rent" ? "🏠 Оренда" : "💰 Купівля"} · ${c.propType === "any" ? "будь-який тип" : L.propType[c.propType]}`,
+    `📍 ${esc(c.city)}`,
+  ];
+  if (c.rooms) lines.push(`🛏 Кімнат: ${L.rooms[c.rooms]}`);
+  if (c.priceMax) lines.push(`💵 До ${fmtNum(c.priceMax)} ${SYM[c.currency]}`);
+  if (c.contact) lines.push(`📞 Контакт: ${esc(c.contact)}`);
+  return lines.join("\n");
+}
+
+const menuKb = () =>
+  new InlineKeyboard().text("📝 Подати оголошення", "begin").row().text("🔎 Шукати житло", "search");
 
 /* ============ Показ кроків ============ */
 async function clearKb(ctx, ids) {
@@ -241,9 +360,9 @@ async function ask(ctx, state) {
   state.photoMsgId = null;
   clearTimeout(state.photoTimer);
 
-  if (state.i >= STEPS.length) return showSummary(ctx, state);
+  if (state.i >= state.steps.length) return showSummary(ctx, state);
 
-  const step = STEPS[state.i];
+  const step = state.steps[state.i];
   if (state.replyKb && step.kind !== "contact") await dropReplyKb(ctx, state);
 
   const { n, total } = progress(state);
@@ -279,9 +398,11 @@ async function ask(ctx, state) {
 }
 
 async function showSummary(ctx, state) {
-  state.i = STEPS.length;
+  state.i = state.steps.length;
   const text =
-    `<b>Перевірте ваше оголошення:</b>\n\n${formatListing(buildData(state), state.photos.length)}\n\nВсе вірно?`;
+    state.mode === "search"
+      ? `<b>Перевірте ваш запит на пошук:</b>\n\n${formatCriteria(buildData(state))}\n\nВсе вірно?`
+      : `<b>Перевірте ваше оголошення:</b>\n\n${formatListing(buildData(state), state.photos.length)}\n\nВсе вірно?`;
   const kb = new InlineKeyboard()
     .text("✅ Надіслати", "submit")
     .row()
@@ -293,10 +414,12 @@ async function showSummary(ctx, state) {
   state.lastMsgId = m.message_id;
 }
 
-async function startFlow(ctx) {
+async function startFlow(ctx, mode = "post") {
   const old = sessions.get(ctx.from.id);
   if (old) clearTimeout(old.photoTimer);
   const state = {
+    mode, // "post" — подача оголошення, "search" — пошук житла
+    steps: mode === "search" ? SEARCH_STEPS : STEPS,
     i: 0,
     d: {},
     photos: [],
@@ -317,7 +440,7 @@ async function cancelFlow(ctx, state) {
   if (state.replyKb) await dropReplyKb(ctx, state);
   sessions.delete(ctx.from.id);
   await ctx.reply("❌ Заповнення скасовано. Щоб почати знову — натисніть кнопку нижче.", {
-    reply_markup: new InlineKeyboard().text("📝 Подати оголошення", "begin"),
+    reply_markup: menuKb(),
   });
 }
 
@@ -336,7 +459,7 @@ async function handleNav(ctx, state, action) {
     state.i = p;
     return ask(ctx, state);
   }
-  const step = STEPS[state.i];
+  const step = state.steps[state.i];
   if (!step) return;
   if (action === "skip" && step.skippable) return advance(ctx, state, step.key, undefined);
   if (action === "photos" && step.kind === "photos") return advance(ctx, state, step.key, undefined);
@@ -356,14 +479,16 @@ priv.command("start", async (ctx) => {
     sessions.delete(ctx.from.id);
   }
   await ctx.reply(
-    "👋 Вітаю! Це бот для подання оголошень про оренду та продаж нерухомості.\n\n" +
-      "Я поставлю кілька простих запитань — це займе 2–3 хвилини. " +
-      "Після перевірки адміністратором ми зв’яжемося з вами.\n\nГотові почати?",
-    { reply_markup: new InlineKeyboard().text("📝 Подати оголошення", "begin") }
+    "👋 Вітаю! Це бот для оренди та продажу нерухомості.\n\n" +
+      "📝 Подати оголошення — поставлю кілька простих запитань, це займе 2–3 хвилини.\n" +
+      "🔎 Шукати житло — оберете параметри, а я підберу оголошення.\n\n" +
+      "Після перевірки адміністратором ми зв’яжемося з вами.\n\nЩо робимо?",
+    { reply_markup: menuKb() }
   );
 });
 
-priv.command("new", async (ctx) => startFlow(ctx));
+priv.command("new", async (ctx) => startFlow(ctx, "post"));
+priv.command("search", async (ctx) => startFlow(ctx, "search"));
 
 priv.command("cancel", async (ctx) => {
   const state = getState(ctx);
@@ -374,7 +499,15 @@ priv.command("cancel", async (ctx) => {
 bot.callbackQuery(["begin", "restart"], async (ctx) => {
   await ctx.answerCallbackQuery();
   await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(() => {});
-  await startFlow(ctx);
+  // «Заповнити заново» лишає той самий режим (оголошення / пошук)
+  const mode = ctx.callbackQuery.data === "restart" ? getState(ctx)?.mode || "post" : "post";
+  await startFlow(ctx, mode);
+});
+
+bot.callbackQuery("search", async (ctx) => {
+  await ctx.answerCallbackQuery();
+  await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(() => {});
+  await startFlow(ctx, "search");
 });
 
 /* ============ Кнопки анкети ============ */
@@ -384,7 +517,7 @@ bot.callbackQuery(/^c:(\w+):(\w+)$/, async (ctx) => {
   const state = getState(ctx);
   if (!state) return ctx.answerCallbackQuery(STALE);
   const [, key, val] = ctx.match;
-  const step = STEPS[state.i];
+  const step = state.steps[state.i];
   if (!step || step.key !== key || step.kind !== "choice" || !(val in step.options)) {
     return ctx.answerCallbackQuery();
   }
@@ -454,10 +587,10 @@ async function onUserText(ctx) {
   if (text === BTN_CANCEL) return withLock(state, () => handleNav(ctx, state, "cancel"));
   if (text === BTN_BACK) return withLock(state, () => handleNav(ctx, state, "back"));
 
-  if (state.i >= STEPS.length) {
-    return ctx.reply("Скористайтеся кнопками під підсумком оголошення 👆");
+  if (state.i >= state.steps.length) {
+    return ctx.reply("Скористайтеся кнопками під підсумком 👆");
   }
-  const step = STEPS[state.i];
+  const step = state.steps[state.i];
 
   return withLock(state, async () => {
     switch (step.kind) {
@@ -495,7 +628,7 @@ async function onUserText(ctx) {
 priv.on("message:contact", async (ctx) => {
   const state = getState(ctx);
   if (!state) return ctx.reply("Щоб подати оголошення, натисніть /start");
-  const step = STEPS[state.i];
+  const step = state.steps[state.i];
   if (!step || step.kind !== "contact") return;
   const c = ctx.msg.contact;
   if (c.user_id && c.user_id !== ctx.from.id) {
@@ -506,26 +639,29 @@ priv.on("message:contact", async (ctx) => {
 });
 
 /* ============ Скрін оплати ============ */
-const payAwait = new Map(); // userId -> номер оголошення, за яке чекаємо оплату
+const kindLabel = (kind) => (kind === "search" ? "пошук" : "оголошення");
 
 async function forwardReceipt(ctx, kind, fileId) {
-  if (!ADMIN_CHAT_ID) return ctx.reply("Щоб подати оголошення, натисніть /start");
+  if (!ADMIN_CHAT_ID) return ctx.reply("Щоб почати, натисніть /start");
   const u = ctx.from;
-  const id = payAwait.get(u.id);
+  const req = awaitingPayment(u.id); // заявка, за яку чекаємо оплату (з бази, тож переживає перезапуск)
   const name = [u.first_name, u.last_name].filter(Boolean).join(" ") || "Користувач";
   const caption =
-    `🧾 <b>Скрін оплати${id ? ` · оголошення #${esc(id)}` : ""}</b>\n` +
+    `🧾 <b>Скрін оплати${req ? ` · ${kindLabel(req.kind)} #${esc(req.id)}` : ""}</b>\n` +
     `👤 <a href="tg://user?id=${u.id}">${esc(name)}</a>${u.username ? ` (@${esc(u.username)})` : ""} · ID <code>${u.id}</code>` +
-    `\n💳 Очікується ${fmtNum(AD_PRICE)} грн`;
-  const opts = {
-    caption,
-    parse_mode: "HTML",
-    reply_markup: new InlineKeyboard().text("💬 Відповісти", `a:re:${id || "0"}:${u.id}`),
-  };
+    (req ? `\n💳 Очікується ${fmtNum(priceOf(req.kind))} грн` : "\n⚠️ Активної заявки, що чекає оплати, не знайдено");
+  const kb = new InlineKeyboard();
+  if (req) kb.text("✅ Оплату підтверджено", `a:pd:${req.id}:${u.id}`).row();
+  kb.text("💬 Відповісти", `a:re:${req ? req.id : "0"}:${u.id}`);
+  const opts = { caption, parse_mode: "HTML", reply_markup: kb };
   try {
     if (kind === "photo") await ctx.api.sendPhoto(ADMIN_CHAT_ID, fileId, opts);
     else await ctx.api.sendDocument(ADMIN_CHAT_ID, fileId, opts);
-    await ctx.reply("✅ Скрін отримано. Адміністратор перевірить оплату й напише вам.");
+    if (req) {
+      req.receiptAt = Date.now();
+      saveDb();
+    }
+    await ctx.reply("✅ Скрін отримано. Адміністратор перевірить оплату — і я одразу напишу вам.");
   } catch (e) {
     console.error("forwardReceipt:", e.message);
     await ctx.reply("Не вдалося надіслати скрін. Спробуйте ще раз трохи пізніше.");
@@ -546,7 +682,7 @@ priv.on("message:photo", async (ctx) => {
     const sizes = ctx.msg.photo;
     return forwardReceipt(ctx, "photo", sizes[sizes.length - 1].file_id);
   }
-  const step = STEPS[state.i];
+  const step = state.steps[state.i];
   if (!step || step.kind !== "photos") {
     return ctx.reply("Фото знадобляться на кроці «Фото». Поки що дайте відповідь на поточне питання 🙂");
   }
@@ -580,7 +716,7 @@ priv.on("message:photo", async (ctx) => {
 });
 
 /* ============ Надсилання заявки адміну ============ */
-async function sendToAdmin(api, user, id, d, photos) {
+async function sendToAdmin(api, user, id, d, photos, mode = "post") {
   const name = [user.first_name, user.last_name].filter(Boolean).join(" ") || "Користувач";
   const userLine = `👤 Від: <a href="tg://user?id=${user.id}">${esc(name)}</a>${user.username ? ` (@${esc(user.username)})` : ""} · ID <code>${user.id}</code>`;
   const cap = `📎 Фото до заявки #${id}`;
@@ -600,16 +736,16 @@ async function sendToAdmin(api, user, id, d, photos) {
     .row()
     .text("💬 Відповісти", `a:re:${id}:${user.id}`);
 
-  await api.sendMessage(
-    ADMIN_CHAT_ID,
-    `🆕 <b>Нова заявка #${id}</b>\n\n${formatListing(d, photos.length)}\n\n${userLine}`,
-    { parse_mode: "HTML", reply_markup: kb }
-  );
+  const body =
+    mode === "search"
+      ? `🔎 <b>Запит на пошук #${id}</b> (${fmtNum(SEARCH_PRICE)} грн)\n\n${formatCriteria(d)}`
+      : `🆕 <b>Нова заявка #${id}</b> (${fmtNum(POST_PRICE)} грн)\n\n${formatListing(d, photos.length)}`;
+  await api.sendMessage(ADMIN_CHAT_ID, `${body}\n\n${userLine}`, { parse_mode: "HTML", reply_markup: kb });
 }
 
 bot.callbackQuery("submit", async (ctx) => {
   const state = getState(ctx);
-  if (!state || state.i < STEPS.length) return ctx.answerCallbackQuery(STALE);
+  if (!state || state.i < state.steps.length) return ctx.answerCallbackQuery(STALE);
   if (state.submitting) return ctx.answerCallbackQuery();
   if (!ADMIN_CHAT_ID) {
     return ctx.answerCallbackQuery({ text: "Бот ще не налаштований. Спробуйте пізніше.", show_alert: true });
@@ -624,13 +760,26 @@ bot.callbackQuery("submit", async (ctx) => {
 
   state.submitting = true;
   const id = genId();
+  const data = buildData(state);
   try {
-    await sendToAdmin(ctx.api, ctx.from, id, buildData(state), state.photos);
+    await sendToAdmin(ctx.api, ctx.from, id, data, state.photos, state.mode);
   } catch (e) {
     console.error("sendToAdmin:", e.message);
     state.submitting = false;
     return ctx.answerCallbackQuery({ text: "Не вдалося надіслати. Спробуйте ще раз трохи пізніше.", show_alert: true });
   }
+
+  db.requests[id] = {
+    id,
+    kind: state.mode,
+    userId: ctx.from.id,
+    username: ctx.from.username || null,
+    d: data,
+    photos: state.photos,
+    status: "new",
+    createdAt: Date.now(),
+  };
+  saveDb();
 
   lastSubmit.set(ctx.from.id, Date.now());
   await ctx.answerCallbackQuery();
@@ -638,9 +787,90 @@ bot.callbackQuery("submit", async (ctx) => {
   clearTimeout(state.photoTimer);
   sessions.delete(ctx.from.id);
   await ctx.reply(
-    `✅ Дякуємо! Ваше оголошення №${id} надіслано на розгляд.\nМи зв’яжемося з вами найближчим часом.`,
-    { reply_markup: new InlineKeyboard().text("📝 Подати ще одне", "begin") }
+    state.mode === "search"
+      ? `✅ Дякуємо! Ваш запит №${id} надіслано на розгляд.\nМи зв’яжемося з вами найближчим часом.`
+      : `✅ Дякуємо! Ваше оголошення №${id} надіслано на розгляд.\nМи зв’яжемося з вами найближчим часом.`,
+    { reply_markup: menuKb() }
   );
+});
+
+/* ============ Пошук по опублікованих оголошеннях ============ */
+const norm = (s) => String(s).toLowerCase().replace(/[’`ʼ]/g, "'").trim();
+
+function matches(l, c) {
+  if (l.kind !== "post" || l.status !== "paid" || !l.d) return false;
+  const d = l.d;
+  if (d.dealType !== c.dealType) return false;
+  if (c.propType !== "any" && d.propType !== c.propType) return false;
+  const a = norm(d.city);
+  const b = norm(c.city);
+  if (!a.includes(b) && !b.includes(a)) return false;
+  if (c.rooms && d.rooms !== c.rooms) return false;
+  if (c.priceMax && (d.currency !== c.currency || d.price > c.priceMax)) return false;
+  return true;
+}
+
+// Шукає оголошення за критеріями і надсилає користувачу (викликається після підтвердження оплати)
+async function runSearch(api, userId, c) {
+  const ids = Object.values(db.requests)
+    .filter((l) => matches(l, c))
+    .sort((x, y) => (y.paidAt || 0) - (x.paidAt || 0))
+    .map((l) => l.id);
+  searchCache.set(userId, { ids, shown: 0, touched: Date.now() });
+
+  if (!ids.length) {
+    await api.sendMessage(
+      userId,
+      `😕 За вашим запитом поки немає оголошень:\n\n${formatCriteria({ ...c, contact: undefined })}\n\n` +
+        "Щойно з’являться підходящі — зв’яжіться з нами, і ми підкажемо.",
+      { parse_mode: "HTML", reply_markup: menuKb() }
+    );
+    return;
+  }
+  await api.sendMessage(userId, `🔎 Знайдено оголошень: <b>${ids.length}</b>`, { parse_mode: "HTML" });
+  await showResults(api, userId);
+}
+
+async function showResults(api, userId) {
+  const r = searchCache.get(userId);
+  if (!r) {
+    return api.sendMessage(userId, "Результати застаріли. Щоб почати новий пошук — натисніть /start");
+  }
+  r.touched = Date.now();
+  const batch = r.ids
+    .slice(r.shown, r.shown + SEARCH_PAGE)
+    .map((id) => db.requests[id])
+    .filter(Boolean);
+  r.shown += SEARCH_PAGE;
+
+  for (const l of batch) {
+    const photos = (l.photos || []).slice(0, 4);
+    try {
+      if (photos.length === 1) await api.sendPhoto(userId, photos[0]);
+      else if (photos.length > 1) {
+        await api.sendMediaGroup(userId, photos.map((f) => ({ type: "photo", media: f })));
+      }
+    } catch (e) {
+      console.error("search photos:", e.message);
+    }
+    await api.sendMessage(userId, `🏷 <b>№${l.id}</b>\n${formatListing(l.d, 0, { showPhotos: false })}`, {
+      parse_mode: "HTML",
+    });
+  }
+
+  const left = r.ids.length - r.shown;
+  const kb = new InlineKeyboard();
+  if (left > 0) kb.text(`➡️ Показати ще (${left})`, "s:more").row();
+  kb.text("🔎 Новий пошук", "search");
+  await api.sendMessage(userId, left > 0 ? "Це ще не все 👇" : "Це всі оголошення за вашим запитом.", {
+    reply_markup: kb,
+  });
+}
+
+bot.callbackQuery("s:more", async (ctx) => {
+  await ctx.answerCallbackQuery();
+  await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(() => {});
+  await showResults(ctx.api, ctx.from.id);
 });
 
 /* ============ Адмін-чат ============ */
@@ -665,7 +895,7 @@ function statusKb(label, name, id, uid) {
 
 bot.callbackQuery("noop", (ctx) => ctx.answerCallbackQuery());
 
-bot.callbackQuery(/^a:(ok|no|re):(\w+):(\d+)$/, async (ctx) => {
+bot.callbackQuery(/^a:(ok|no|re|pd):(\w+):(\d+)$/, async (ctx) => {
   if (!ADMIN_CHAT_ID || ctx.chat?.id !== ADMIN_CHAT_ID) return ctx.answerCallbackQuery();
   const [, act, id, uid] = ctx.match;
   const userId = Number(uid);
@@ -686,6 +916,41 @@ bot.callbackQuery(/^a:(ok|no|re):(\w+):(\d+)$/, async (ctx) => {
     return;
   }
 
+  // pd: адмін підтвердив, що гроші надійшли
+  if (act === "pd") {
+    const firstPd = msg.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data || "";
+    const req = db.requests[id];
+    if (!firstPd.startsWith("a:pd:") || !req || req.status !== "accepted") {
+      return ctx.answerCallbackQuery({ text: "Цю оплату вже опрацьовано", show_alert: true });
+    }
+    req.status = "paid";
+    req.paidAt = Date.now();
+    saveDb();
+    await ctx.answerCallbackQuery({ text: "Оплату підтверджено" });
+    await ctx.editMessageReplyMarkup({ reply_markup: statusKb("✅ Оплачено", adminName(ctx.from), id, userId) });
+    if (req.kind === "search") {
+      await safeSend(ctx.api, userId, `✅ Оплату підтверджено, дякуємо! Ось що я знайшов за вашим запитом №${esc(id)}:`);
+      try {
+        await runSearch(ctx.api, userId, req.d);
+      } catch (e) {
+        console.error("runSearch:", e.message);
+        await ctx.api.sendMessage(ADMIN_CHAT_ID, `⚠️ Не вдалося надіслати результати пошуку #${id} (можливо, користувач заблокував бота).`);
+      }
+    } else {
+      const ok = await safeSend(
+        ctx.api,
+        userId,
+        `✅ Оплату підтверджено, дякуємо! Ваше оголошення №${esc(id)} опубліковано й тепер доступне в пошуку.`
+      );
+      if (!ok) {
+        await ctx.api.sendMessage(ADMIN_CHAT_ID, "⚠️ Не вдалося повідомити користувача (можливо, він заблокував бота).", {
+          reply_parameters: { message_id: msg.message_id },
+        });
+      }
+    }
+    return;
+  }
+
   // ok / no: перевіряємо, що заявку ще ніхто не опрацював
   const firstBtn = msg.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data || "";
   if (!firstBtn.startsWith("a:ok:")) {
@@ -695,14 +960,26 @@ bot.callbackQuery(/^a:(ok|no|re):(\w+):(\d+)$/, async (ctx) => {
   if (act === "ok") {
     await ctx.answerCallbackQuery({ text: "Прийнято" });
     await ctx.editMessageReplyMarkup({ reply_markup: statusKb("✅ Прийнято", adminName(ctx.from), id, userId) });
+    // запам'ятовуємо, що заявка прийнята й чекає оплати (заявки, створені до цього оновлення, теж підхоплюються)
+    let req = db.requests[id];
+    if (!req) req = db.requests[id] = { id, kind: "post", userId, d: null, photos: [], createdAt: Date.now() };
+    req.status = "accepted";
+    req.acceptedAt = Date.now();
+    saveDb();
+    const price = priceOf(req.kind);
+    const isSearch = req.kind === "search";
     const payText = PAY_CARD
-      ? `\n\n💳 Для публікації оплатіть <b>${fmtNum(AD_PRICE)} грн</b> на картку:\n<code>${esc(PAY_CARD)}</code>` +
+      ? `\n\n💳 ${isSearch ? "Вартість пошуку" : "Для публікації оплатіть"}: <b>${fmtNum(price)} грн</b>.\n` +
+        `Переведіть на картку:\n<code>${esc(PAY_CARD)}</code>` +
         (PAY_RECIPIENT ? `\nОтримувач: ${esc(PAY_RECIPIENT)}` : "") +
         `\nУ призначенні платежу вкажіть: <code>${esc(id)}</code>` +
         `\n\n📸 Після оплати надішліть сюди <b>скріншот переказу</b> — і все.`
       : "\n\nМи зв’яжемося з вами найближчим часом.";
-    const ok = await safeSend(ctx.api, userId, `✅ Ваше оголошення №${esc(id)} прийнято.${payText}`);
-    if (ok && PAY_CARD) payAwait.set(userId, id);
+    const ok = await safeSend(
+      ctx.api,
+      userId,
+      `✅ ${isSearch ? `Ваш запит на пошук №${esc(id)} прийнято.` : `Ваше оголошення №${esc(id)} прийнято.`}${payText}`
+    );
     if (!ok) {
       await ctx.api.sendMessage(ADMIN_CHAT_ID, "⚠️ Не вдалося повідомити користувача (можливо, він заблокував бота).", {
         reply_parameters: { message_id: msg.message_id },
@@ -744,6 +1021,10 @@ async function onAdminText(ctx) {
 
   // кінд "no" — відхилення з причиною
   const reason = text === "-" ? "" : `\nПричина: ${esc(text)}`;
+  if (db.requests[id] && db.requests[id].status !== "paid") {
+    db.requests[id].status = "rejected";
+    saveDb();
+  }
   const ok = await safeSend(ctx.api, userId, `❌ На жаль, ваше оголошення №${esc(id)} не прийнято.${reason}`);
   await ctx.api
     .editMessageReplyMarkup(ADMIN_CHAT_ID, Number(cardId), {
@@ -773,6 +1054,7 @@ async function main() {
   await bot.api.setMyCommands([
     { command: "start", description: "Почати" },
     { command: "new", description: "Подати оголошення" },
+    { command: "search", description: "Шукати житло" },
     { command: "cancel", description: "Скасувати заповнення" },
   ]);
 
