@@ -18,7 +18,20 @@ const PAY_RECIPIENT = (process.env.PAY_RECIPIENT || "").trim();
 const DATA_DIR = process.env.DATA_DIR || "./data";
 // Рядок підключення до безкоштовного Postgres (Neon / Supabase). Якщо задано — файл не використовується
 // channel_binding=require з рядка Neon призначений для psql; драйвер pg його не підтримує, тому прибираємо
-const DATABASE_URL = (process.env.DATABASE_URL || "").trim().replace(/([?&])channel_binding=[^&]*&?/, "$1").replace(/[?&]$/, "");
+// sslmode теж прибираємо: SSL вмикається явно в Pool, а sslmode у рядку викликає попередження Node
+function cleanDbUrl(raw) {
+  const v = (raw || "").trim();
+  if (!v) return "";
+  try {
+    const u = new URL(v);
+    u.searchParams.delete("channel_binding");
+    u.searchParams.delete("sslmode");
+    return u.toString();
+  } catch {
+    return v;
+  }
+}
+const DATABASE_URL = cleanDbUrl(process.env.DATABASE_URL);
 const SEARCH_PAGE = 3; // скільки оголошень показувати за раз
 // На Render змінна RENDER_EXTERNAL_URL підставляється автоматично
 const PUBLIC_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || "").replace(/\/+$/, "");
@@ -128,6 +141,7 @@ const L = {
     room: "🚪 Кімната",
     commercial: "🏬 Комерційна",
     land: "🌳 Ділянка",
+    other: "✏️ Інше",
   },
   rooms: { 1: "1", 2: "2", 3: "3", 4: "4", 5: "5+" },
   currency: { UAH: "₴ Гривня", USD: "$ Долар", EUR: "€ Євро" },
@@ -149,6 +163,14 @@ const STEPS = [
     q: "Який тип нерухомості?",
     options: L.propType,
     perRow: 2,
+  },
+  {
+    key: "propTypeOther",
+    kind: "text",
+    when: (d) => d.propType === "other",
+    q: "✏️ Напишіть, який саме тип нерухомості. Наприклад: гараж, склад, паркомісце, будинок біля озера…",
+    min: 2,
+    max: 40,
   },
   {
     key: "city",
@@ -273,6 +295,13 @@ const SEARCH_STEPS = [
     perRow: 3,
   },
   {
+    key: "wishes",
+    kind: "text",
+    skippable: true,
+    q: "💬 Опишіть свої побажання: район, поверх, з тваринами чи ні, меблі, термін, бюджет — що завгодно. Або натисніть «Пропустити».",
+    max: 800,
+  },
+  {
     key: "contact",
     kind: "contact",
     q: "📞 Як з вами зв’язатися? Натисніть кнопку нижче, щоб поділитися номером, або напишіть номер телефону чи @username.",
@@ -345,7 +374,8 @@ async function withLock(state, fn) {
 /* ============ Форматування оголошення ============ */
 function formatListing(d, photosCount, { showPhotos = true } = {}) {
   const lines = [];
-  lines.push(`${L.dealType[d.dealType]} · ${L.propType[d.propType]}`);
+  const propLabel = d.propType === "other" && d.propTypeOther ? `✏️ ${esc(d.propTypeOther)}` : L.propType[d.propType];
+  lines.push(`${L.dealType[d.dealType]} · ${propLabel}`);
   lines.push(`📍 <b>${esc(d.city)}</b>, ${esc(d.address)}`);
   if (d.rooms) lines.push(`🛏 Кімнат: ${L.rooms[d.rooms]}`);
   lines.push(`📐 Площа: ${fmtNum(d.area)} м²`);
@@ -365,6 +395,7 @@ function formatCriteria(c) {
   ];
   if (c.rooms) lines.push(`🛏 Кімнат: ${L.rooms[c.rooms]}`);
   if (c.priceMax) lines.push(`💵 До ${fmtNum(c.priceMax)} ${SYM[c.currency]}`);
+  if (c.wishes) lines.push(`💬 Побажання: ${esc(c.wishes)}`);
   if (c.contact) lines.push(`📞 Контакт: ${esc(c.contact)}`);
   return lines.join("\n");
 }
