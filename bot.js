@@ -401,7 +401,10 @@ function formatCriteria(c) {
 }
 
 const menuKb = () =>
-  new InlineKeyboard().text("📝 Подати оголошення", "begin").row().text("🔎 Шукати житло", "search");
+  new InlineKeyboard()
+    .text(`📝 Подати оголошення · ${fmtNum(POST_PRICE)} грн`, "begin")
+    .row()
+    .text(`🔎 Шукати житло · ${fmtNum(SEARCH_PRICE)} грн`, "search");
 
 /* ============ Показ кроків ============ */
 async function clearKb(ctx, ids) {
@@ -549,8 +552,8 @@ priv.command("start", async (ctx) => {
   }
   await ctx.reply(
     "👋 Вітаю! Це бот для оренди та продажу нерухомості.\n\n" +
-      "📝 Подати оголошення — поставлю кілька простих запитань, це займе 2–3 хвилини.\n" +
-      "🔎 Шукати житло — оберете параметри, а я підберу оголошення.\n\n" +
+      `📝 Подати оголошення — ${fmtNum(POST_PRICE)} грн. Поставлю кілька простих запитань, це займе 2–3 хвилини.\n` +
+      `🔎 Шукати житло — ${fmtNum(SEARCH_PRICE)} грн. Оберете параметри, а я підберу оголошення.\n\n` +
       "Після перевірки адміністратором ми зв’яжемося з вами.\n\nЩо робимо?",
     { reply_markup: menuKb() }
   );
