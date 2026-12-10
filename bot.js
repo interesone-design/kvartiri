@@ -12,7 +12,7 @@ const PORT = Number(process.env.PORT) || 3000;
 // Оплата після того, як адмін натиснув «Прийняти» (переказ на картку + скрін)
 const POST_PRICE = Number(process.env.POST_PRICE || process.env.AD_PRICE) || 200; // подача оголошення, грн
 const SEARCH_PRICE = Number(process.env.SEARCH_PRICE) || 100; // пошук житла, грн
-const PAY_CARD = (process.env.PAY_CARD || "4441 1111 5339 9617").trim();
+const PAY_CARD = (process.env.PAY_CARD || "").trim();
 const PAY_RECIPIENT = (process.env.PAY_RECIPIENT || "").trim();
 // Папка для бази (заявки та опубліковані оголошення). На Render підключіть Disk і вкажіть його шлях
 const DATA_DIR = process.env.DATA_DIR || "./data";
@@ -72,7 +72,7 @@ const short = (s, n = 24) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
 // Зберігання: якщо задано DATABASE_URL — безкоштовний Postgres (Neon / Supabase), дані переживають деплої.
 // Якщо ні — JSON-файл у DATA_DIR (на Render без диска він стирається при кожному деплої).
 const DB_FILE = path.join(DATA_DIR, "db.json");
-let db = { requests: {} };
+let db = { requests: {}, sessions: {} };
 let pool = null;
 let writeChain = Promise.resolve();
 
@@ -92,6 +92,13 @@ async function loadDb() {
     }
   }
   if (!db.requests) db.requests = {};
+  if (!db.sessions) db.sessions = {};
+  for (const [uid, saved] of Object.entries(db.sessions)) {
+    if (!saved || Date.now() - (saved.touched || 0) > SESSION_TTL_MS) continue;
+    const mode = saved.mode === "search" ? "search" : "post";
+    sessions.set(Number(uid), { ...saved, mode, steps: mode === "search" ? SEARCH_STEPS : STEPS, busy: false, submitting: false, photoTimer: null });
+  }
+  console.log(`♻️ Відновлено анкет: ${sessions.size}`);
 }
 
 function saveDb() {
@@ -356,6 +363,15 @@ setInterval(() => {
   }
 }, 30 * 60 * 1000).unref();
 
+function persistSessions() {
+  db.sessions = Object.fromEntries([...sessions.entries()].map(([uid, s]) => [uid, {
+    mode: s.mode, i: s.i, d: s.d, photos: s.photos, lastMsgId: s.lastMsgId,
+    photoMsgId: s.photoMsgId, replyKb: s.replyKb, photoLimitShown: s.photoLimitShown,
+    touched: Date.now(),
+  }]));
+  saveDb();
+}
+
 function getState(ctx) {
   const s = ctx.from ? sessions.get(ctx.from.id) : null;
   if (s) s.touched = Date.now();
@@ -569,7 +585,7 @@ priv.command("cancel", async (ctx) => {
 });
 
 bot.callbackQuery(["begin", "restart"], async (ctx) => {
-  await ctx.answerCallbackQuery();
+  await safeAnswerCallback(ctx, );
   await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(() => {});
   // «Заповнити заново» лишає той самий режим (оголошення / пошук)
   const mode = ctx.callbackQuery.data === "restart" ? getState(ctx)?.mode || "post" : "post";
@@ -577,23 +593,31 @@ bot.callbackQuery(["begin", "restart"], async (ctx) => {
 });
 
 bot.callbackQuery("search", async (ctx) => {
-  await ctx.answerCallbackQuery();
+  await safeAnswerCallback(ctx, );
   await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(() => {});
   await startFlow(ctx, "search");
 });
+
+async function safeAnswerCallback(ctx, options) {
+  try { await safeAnswerCallback(ctx, options); }
+  catch (e) {
+    const message = e?.description || e?.message || String(e);
+    if (!/query is too old|response timeout expired|query ID is invalid/i.test(message)) console.error("answerCallbackQuery:", message);
+  }
+}
 
 /* ============ Кнопки анкети ============ */
 const STALE = { text: "Сесія застаріла. Натисніть /start", show_alert: true };
 
 bot.callbackQuery(/^c:(\w+):(\w+)$/, async (ctx) => {
   const state = getState(ctx);
-  if (!state) return ctx.answerCallbackQuery(STALE);
+  if (!state) return safeAnswerCallback(ctx, STALE);
   const [, key, val] = ctx.match;
   const step = state.steps[state.i];
   if (!step || step.key !== key || step.kind !== "choice" || !(val in step.options)) {
-    return ctx.answerCallbackQuery();
+    return safeAnswerCallback(ctx, );
   }
-  await ctx.answerCallbackQuery();
+  await safeAnswerCallback(ctx, );
   await withLock(state, async () => {
     const label = step.options[val];
     const msg = ctx.callbackQuery.message;
@@ -607,8 +631,8 @@ bot.callbackQuery(/^c:(\w+):(\w+)$/, async (ctx) => {
 
 bot.callbackQuery(/^nav:(back|skip|cancel|photos)$/, async (ctx) => {
   const state = getState(ctx);
-  if (!state) return ctx.answerCallbackQuery(STALE);
-  await ctx.answerCallbackQuery();
+  if (!state) return safeAnswerCallback(ctx, STALE);
+  await safeAnswerCallback(ctx, );
   await withLock(state, () => handleNav(ctx, state, ctx.match[1]));
 });
 
@@ -817,14 +841,14 @@ async function sendToAdmin(api, user, id, d, photos, mode = "post") {
 
 bot.callbackQuery("submit", async (ctx) => {
   const state = getState(ctx);
-  if (!state || state.i < state.steps.length) return ctx.answerCallbackQuery(STALE);
-  if (state.submitting) return ctx.answerCallbackQuery();
+  if (!state || state.i < state.steps.length) return safeAnswerCallback(ctx, STALE);
+  if (state.submitting) return safeAnswerCallback(ctx, );
   if (!ADMIN_CHAT_ID) {
-    return ctx.answerCallbackQuery({ text: "Бот ще не налаштований. Спробуйте пізніше.", show_alert: true });
+    return safeAnswerCallback(ctx, { text: "Бот ще не налаштований. Спробуйте пізніше.", show_alert: true });
   }
   const last = lastSubmit.get(ctx.from.id) || 0;
   if (Date.now() - last < COOLDOWN_MS) {
-    return ctx.answerCallbackQuery({
+    return safeAnswerCallback(ctx, {
       text: "Зачекайте хвилину перед наступною заявкою.",
       show_alert: true,
     });
@@ -838,7 +862,7 @@ bot.callbackQuery("submit", async (ctx) => {
   } catch (e) {
     console.error("sendToAdmin:", e.message);
     state.submitting = false;
-    return ctx.answerCallbackQuery({ text: "Не вдалося надіслати. Спробуйте ще раз трохи пізніше.", show_alert: true });
+    return safeAnswerCallback(ctx, { text: "Не вдалося надіслати. Спробуйте ще раз трохи пізніше.", show_alert: true });
   }
 
   db.requests[id] = {
@@ -854,7 +878,7 @@ bot.callbackQuery("submit", async (ctx) => {
   saveDb();
 
   lastSubmit.set(ctx.from.id, Date.now());
-  await ctx.answerCallbackQuery();
+  await safeAnswerCallback(ctx, );
   await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(() => {});
   clearTimeout(state.photoTimer);
   sessions.delete(ctx.from.id);
@@ -940,7 +964,7 @@ async function showResults(api, userId) {
 }
 
 bot.callbackQuery("s:more", async (ctx) => {
-  await ctx.answerCallbackQuery();
+  await safeAnswerCallback(ctx, );
   await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(() => {});
   await showResults(ctx.api, ctx.from.id);
 });
@@ -965,16 +989,16 @@ function statusKb(label, name, id, uid) {
     .text("💬 Відповісти", `a:re:${id}:${uid}`);
 }
 
-bot.callbackQuery("noop", (ctx) => ctx.answerCallbackQuery());
+bot.callbackQuery("noop", (ctx) => safeAnswerCallback(ctx, ));
 
 bot.callbackQuery(/^a:(ok|no|re|pd):(\w+):(\d+)$/, async (ctx) => {
-  if (!ADMIN_CHAT_ID || ctx.chat?.id !== ADMIN_CHAT_ID) return ctx.answerCallbackQuery();
+  if (!ADMIN_CHAT_ID || ctx.chat?.id !== ADMIN_CHAT_ID) return safeAnswerCallback(ctx, );
   const [, act, id, uid] = ctx.match;
   const userId = Number(uid);
   const msg = ctx.callbackQuery.message;
 
   if (act === "re") {
-    await ctx.answerCallbackQuery();
+    await safeAnswerCallback(ctx, );
     const title = id === "0" ? "Відповідь користувачу" : `Відповідь щодо заявки #${id}`;
     await ctx.api.sendMessage(
       ADMIN_CHAT_ID,
@@ -993,12 +1017,12 @@ bot.callbackQuery(/^a:(ok|no|re|pd):(\w+):(\d+)$/, async (ctx) => {
     const firstPd = msg.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data || "";
     const req = db.requests[id];
     if (!firstPd.startsWith("a:pd:") || !req || req.status !== "accepted") {
-      return ctx.answerCallbackQuery({ text: "Цю оплату вже опрацьовано", show_alert: true });
+      return safeAnswerCallback(ctx, { text: "Цю оплату вже опрацьовано", show_alert: true });
     }
     req.status = "paid";
     req.paidAt = Date.now();
     saveDb();
-    await ctx.answerCallbackQuery({ text: "Оплату підтверджено" });
+    await safeAnswerCallback(ctx, { text: "Оплату підтверджено" });
     await ctx.editMessageReplyMarkup({ reply_markup: statusKb("✅ Оплачено", adminName(ctx.from), id, userId) });
     if (req.kind === "search") {
       await safeSend(ctx.api, userId, `✅ Оплату підтверджено, дякуємо! Ось що я знайшов за вашим запитом №${esc(id)}:`);
@@ -1026,11 +1050,11 @@ bot.callbackQuery(/^a:(ok|no|re|pd):(\w+):(\d+)$/, async (ctx) => {
   // ok / no: перевіряємо, що заявку ще ніхто не опрацював
   const firstBtn = msg.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data || "";
   if (!firstBtn.startsWith("a:ok:")) {
-    return ctx.answerCallbackQuery({ text: "Цю заявку вже опрацьовано", show_alert: true });
+    return safeAnswerCallback(ctx, { text: "Цю заявку вже опрацьовано", show_alert: true });
   }
 
   if (act === "ok") {
-    await ctx.answerCallbackQuery({ text: "Прийнято" });
+    await safeAnswerCallback(ctx, { text: "Прийнято" });
     await ctx.editMessageReplyMarkup({ reply_markup: statusKb("✅ Прийнято", adminName(ctx.from), id, userId) });
     // запам'ятовуємо, що заявка прийнята й чекає оплати (заявки, створені до цього оновлення, теж підхоплюються)
     let req = db.requests[id];
@@ -1061,7 +1085,7 @@ bot.callbackQuery(/^a:(ok|no|re|pd):(\w+):(\d+)$/, async (ctx) => {
   }
 
   // no: питаємо причину
-  await ctx.answerCallbackQuery();
+  await safeAnswerCallback(ctx, );
   await ctx.api.sendMessage(
     ADMIN_CHAT_ID,
     `❌ <b>Відхилення заявки #${id}</b>\nНапишіть причину у відповідь на це повідомлення (або «-», щоб відхилити без причини).\n\n<code>ref:no:${id}:${userId}:${msg.message_id}</code>`,
@@ -1114,6 +1138,11 @@ bot.on("message:text", async (ctx) => {
   }
   if (ctx.chat.type !== "private") return;
   return onUserText(ctx);
+});
+
+bot.use(async (ctx, next) => {
+  await next();
+  persistSessions();
 });
 
 bot.catch((err) => {
