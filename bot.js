@@ -60,8 +60,8 @@ const SECRET =
 const bot = new Bot(BOT_TOKEN);
 
 bot.use(async (ctx, next) => {
-  await next();
-  persistSessions();
+  try { await next(); }
+  finally { persistSessions(); }
 });
 
 /* ============ Допоміжні функції ============ */
@@ -382,8 +382,11 @@ function getState(ctx) {
   if (s) s.touched = Date.now();
   return s || null;
 }
-async function withLock(state, fn) {
-  if (state.busy) return;
+async function withLock(state, fn, ctx) {
+  if (state.busy) {
+    if (ctx) await ctx.reply("⏳ Зачекайте, я ще обробляю попередню дію.").catch(() => {});
+    return;
+  }
   state.busy = true;
   try {
     await fn();
@@ -631,14 +634,14 @@ bot.callbackQuery(/^c:(\w+):(\w+)$/, async (ctx) => {
       .catch(() => {});
     state.lastMsgId = null;
     await advance(ctx, state, key, val);
-  });
+  }, ctx);
 });
 
 bot.callbackQuery(/^nav:(back|skip|cancel|photos)$/, async (ctx) => {
   const state = getState(ctx);
   if (!state) return safeAnswerCallback(ctx, STALE);
   await safeAnswerCallback(ctx);
-  await withLock(state, () => handleNav(ctx, state, ctx.match[1]));
+  await withLock(state, () => handleNav(ctx, state, ctx.match[1]), ctx);
 });
 
 /* ============ Текстові відповіді користувача ============ */
