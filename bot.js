@@ -59,6 +59,11 @@ const SECRET =
 
 const bot = new Bot(BOT_TOKEN);
 
+bot.use(async (ctx, next) => {
+  await next();
+  persistSessions();
+});
+
 /* ============ Допоміжні функції ============ */
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const fmtNum = (n) => Number(n).toLocaleString("uk-UA", { maximumFractionDigits: 2 });
@@ -585,7 +590,7 @@ priv.command("cancel", async (ctx) => {
 });
 
 bot.callbackQuery(["begin", "restart"], async (ctx) => {
-  await safeAnswerCallback(ctx, );
+  await safeAnswerCallback(ctx);
   await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(() => {});
   // «Заповнити заново» лишає той самий режим (оголошення / пошук)
   const mode = ctx.callbackQuery.data === "restart" ? getState(ctx)?.mode || "post" : "post";
@@ -593,13 +598,13 @@ bot.callbackQuery(["begin", "restart"], async (ctx) => {
 });
 
 bot.callbackQuery("search", async (ctx) => {
-  await safeAnswerCallback(ctx, );
+  await safeAnswerCallback(ctx);
   await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(() => {});
   await startFlow(ctx, "search");
 });
 
 async function safeAnswerCallback(ctx, options) {
-  try { await safeAnswerCallback(ctx, options); }
+  try { await ctx.answerCallbackQuery(options); }
   catch (e) {
     const message = e?.description || e?.message || String(e);
     if (!/query is too old|response timeout expired|query ID is invalid/i.test(message)) console.error("answerCallbackQuery:", message);
@@ -615,9 +620,9 @@ bot.callbackQuery(/^c:(\w+):(\w+)$/, async (ctx) => {
   const [, key, val] = ctx.match;
   const step = state.steps[state.i];
   if (!step || step.key !== key || step.kind !== "choice" || !(val in step.options)) {
-    return safeAnswerCallback(ctx, );
+    return safeAnswerCallback(ctx);
   }
-  await safeAnswerCallback(ctx, );
+  await safeAnswerCallback(ctx);
   await withLock(state, async () => {
     const label = step.options[val];
     const msg = ctx.callbackQuery.message;
@@ -632,7 +637,7 @@ bot.callbackQuery(/^c:(\w+):(\w+)$/, async (ctx) => {
 bot.callbackQuery(/^nav:(back|skip|cancel|photos)$/, async (ctx) => {
   const state = getState(ctx);
   if (!state) return safeAnswerCallback(ctx, STALE);
-  await safeAnswerCallback(ctx, );
+  await safeAnswerCallback(ctx);
   await withLock(state, () => handleNav(ctx, state, ctx.match[1]));
 });
 
@@ -842,7 +847,7 @@ async function sendToAdmin(api, user, id, d, photos, mode = "post") {
 bot.callbackQuery("submit", async (ctx) => {
   const state = getState(ctx);
   if (!state || state.i < state.steps.length) return safeAnswerCallback(ctx, STALE);
-  if (state.submitting) return safeAnswerCallback(ctx, );
+  if (state.submitting) return safeAnswerCallback(ctx);
   if (!ADMIN_CHAT_ID) {
     return safeAnswerCallback(ctx, { text: "Бот ще не налаштований. Спробуйте пізніше.", show_alert: true });
   }
@@ -878,7 +883,7 @@ bot.callbackQuery("submit", async (ctx) => {
   saveDb();
 
   lastSubmit.set(ctx.from.id, Date.now());
-  await safeAnswerCallback(ctx, );
+  await safeAnswerCallback(ctx);
   await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(() => {});
   clearTimeout(state.photoTimer);
   sessions.delete(ctx.from.id);
@@ -964,7 +969,7 @@ async function showResults(api, userId) {
 }
 
 bot.callbackQuery("s:more", async (ctx) => {
-  await safeAnswerCallback(ctx, );
+  await safeAnswerCallback(ctx);
   await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(() => {});
   await showResults(ctx.api, ctx.from.id);
 });
@@ -989,16 +994,16 @@ function statusKb(label, name, id, uid) {
     .text("💬 Відповісти", `a:re:${id}:${uid}`);
 }
 
-bot.callbackQuery("noop", (ctx) => safeAnswerCallback(ctx, ));
+bot.callbackQuery("noop", (ctx) => safeAnswerCallback(ctx));
 
 bot.callbackQuery(/^a:(ok|no|re|pd):(\w+):(\d+)$/, async (ctx) => {
-  if (!ADMIN_CHAT_ID || ctx.chat?.id !== ADMIN_CHAT_ID) return safeAnswerCallback(ctx, );
+  if (!ADMIN_CHAT_ID || ctx.chat?.id !== ADMIN_CHAT_ID) return safeAnswerCallback(ctx);
   const [, act, id, uid] = ctx.match;
   const userId = Number(uid);
   const msg = ctx.callbackQuery.message;
 
   if (act === "re") {
-    await safeAnswerCallback(ctx, );
+    await safeAnswerCallback(ctx);
     const title = id === "0" ? "Відповідь користувачу" : `Відповідь щодо заявки #${id}`;
     await ctx.api.sendMessage(
       ADMIN_CHAT_ID,
@@ -1085,7 +1090,7 @@ bot.callbackQuery(/^a:(ok|no|re|pd):(\w+):(\d+)$/, async (ctx) => {
   }
 
   // no: питаємо причину
-  await safeAnswerCallback(ctx, );
+  await safeAnswerCallback(ctx);
   await ctx.api.sendMessage(
     ADMIN_CHAT_ID,
     `❌ <b>Відхилення заявки #${id}</b>\nНапишіть причину у відповідь на це повідомлення (або «-», щоб відхилити без причини).\n\n<code>ref:no:${id}:${userId}:${msg.message_id}</code>`,
@@ -1138,11 +1143,6 @@ bot.on("message:text", async (ctx) => {
   }
   if (ctx.chat.type !== "private") return;
   return onUserText(ctx);
-});
-
-bot.use(async (ctx, next) => {
-  await next();
-  persistSessions();
 });
 
 bot.catch((err) => {
