@@ -77,7 +77,7 @@ const short = (s, n = 24) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
 // Зберігання: якщо задано DATABASE_URL — безкоштовний Postgres (Neon / Supabase), дані переживають деплої.
 // Якщо ні — JSON-файл у DATA_DIR (на Render без диска він стирається при кожному деплої).
 const DB_FILE = path.join(DATA_DIR, "db.json");
-let db = { requests: {}, sessions: {} };
+let db = { requests: {}, sessions: {}, successStories: {}, successSessions: {} };
 let pool = null;
 let writeChain = Promise.resolve();
 
@@ -98,6 +98,11 @@ async function loadDb() {
   }
   if (!db.requests) db.requests = {};
   if (!db.sessions) db.sessions = {};
+  if (!db.successStories) db.successStories = {};
+  if (!db.successSessions) db.successSessions = {};
+  for (const [uid, saved] of Object.entries(db.successSessions)) {
+    if (saved && Date.now() - (saved.touched || 0) <= SESSION_TTL_MS) successSessions.set(Number(uid), saved);
+  }
   for (const [uid, saved] of Object.entries(db.sessions)) {
     if (!saved || Date.now() - (saved.touched || 0) > SESSION_TTL_MS) continue;
     const mode = saved.mode === "search" ? "search" : "post";
@@ -352,6 +357,7 @@ function buildData(state) {
 
 /* ============ Сесії ============ */
 const sessions = new Map();
+const successSessions = new Map();
 const lastSubmit = new Map();
 const searchCache = new Map(); // userId -> { ids, shown, touched } — результати пошуку для «Показати ще»
 
@@ -374,6 +380,7 @@ function persistSessions() {
     photoMsgId: s.photoMsgId, replyKb: s.replyKb, photoLimitShown: s.photoLimitShown,
     touched: Date.now(),
   }]));
+  db.successSessions = Object.fromEntries([...successSessions.entries()].map(([uid, state]) => [uid, { ...state, touched: Date.now() }]));
   saveDb();
 }
 
@@ -428,7 +435,11 @@ const menuKb = () =>
   new InlineKeyboard()
     .text(`📝 Подати оголошення · ${fmtNum(POST_PRICE)} грн`, "begin")
     .row()
-    .text(`🔎 Шукати житло · ${fmtNum(SEARCH_PRICE)} грн`, "search");
+    .text(`🔎 Шукати житло · ${fmtNum(SEARCH_PRICE)} грн`, "search")
+    .row()
+    .text("🎉 Успішні угоди", "success:list")
+    .row()
+    .text("🏡 Я знайшов житло", "success:new");
 
 /* ============ Показ кроків ============ */
 async function clearKb(ctx, ids) {
@@ -585,6 +596,7 @@ priv.command("start", async (ctx) => {
 
 priv.command("new", async (ctx) => startFlow(ctx, "post"));
 priv.command("search", async (ctx) => startFlow(ctx, "search"));
+priv.command("stories", async (ctx) => showSuccessStories(ctx.api, ctx.chat.id));
 
 priv.command("cancel", async (ctx) => {
   const state = getState(ctx);
@@ -685,6 +697,32 @@ async function relayToAdmin(ctx, text) {
 
 async function onUserText(ctx) {
   const text = ctx.msg.text.trim();
+  const successState = successSessions.get(ctx.from.id);
+  if (successState) {
+    successState.touched = Date.now();
+    if (text === "/cancel" || text === "❌ Скасувати") {
+      successSessions.delete(ctx.from.id);
+      saveDb();
+      return ctx.reply("Форму скасовано.", { reply_markup: menuKb() });
+    }
+    if (successState.step === "details") {
+      if (text.length < 4 || text.length > 300) return ctx.reply("Опишіть коротко: місто та яку квартиру знайшли (до 300 символів).");
+      successState.details = text;
+      successState.step = "review";
+      saveDb();
+      return ctx.reply("💬 Тепер напишіть короткий відгук: як усе пройшло? (до 500 символів)");
+    }
+    if (successState.step === "review") {
+      if (text.length < 3 || text.length > 500) return ctx.reply("Відгук має бути від 3 до 500 символів.");
+      successState.review = text;
+      successState.step = "photo";
+      saveDb();
+      return ctx.reply("📷 Можете додати фото ключів або житла. Або пропустіть цей крок.", {
+        reply_markup: new InlineKeyboard().text("➡️ Пропустити фото", "success:skipphoto").row().text("❌ Скасувати", "success:cancel")
+      });
+    }
+    if (successState.step === "photo") return ctx.reply("Надішліть фото або натисніть «Пропустити фото».");
+  }
   const state = getState(ctx);
   if (!state) return relayToAdmin(ctx, text);
 
@@ -781,6 +819,12 @@ priv.on("message:document", async (ctx) => {
 });
 
 priv.on("message:photo", async (ctx) => {
+  const successState = successSessions.get(ctx.from.id);
+  if (successState && successState.step === "photo") {
+    successState.photoId = ctx.msg.photo[ctx.msg.photo.length - 1].file_id;
+    await submitSuccessStory(ctx.api, ctx.from.id, successState);
+    return;
+  }
   const state = getState(ctx);
   if (!state) {
     const sizes = ctx.msg.photo;
@@ -975,6 +1019,125 @@ bot.callbackQuery("s:more", async (ctx) => {
   await safeAnswerCallback(ctx);
   await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } }).catch(() => {});
   await showResults(ctx.api, ctx.from.id);
+});
+
+
+/* ============ Успішні угоди ============ */
+function successId() {
+  let id;
+  do id = crypto.randomBytes(3).toString("hex").toUpperCase();
+  while (db.successStories[id]);
+  return id;
+}
+
+async function startSuccessFlow(ctx) {
+  successSessions.set(ctx.from.id, {
+    step: "details", details: "", review: "", photoId: null,
+    name: [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(" ") || "Користувач",
+    username: ctx.from.username || null, createdAt: Date.now(), touched: Date.now(),
+  });
+  saveDb();
+  await ctx.reply(
+    "🎉 <b>Поділіться успішною угодою!</b>\n\nНапишіть місто та яку квартиру/оголошення ви знайшли через наш канал. Не вказуйте особисті телефони чи точну адресу.",
+    { parse_mode: "HTML", reply_markup: new InlineKeyboard().text("❌ Скасувати", "success:cancel") }
+  );
+}
+
+async function submitSuccessStory(api, userId, state) {
+  if (!ADMIN_CHAT_ID) {
+    await api.sendMessage(userId, "Зараз форма недоступна. Спробуйте пізніше.");
+    successSessions.delete(userId);
+    saveDb();
+    return;
+  }
+  const id = successId();
+  const story = {
+    id, userId, name: state.name, username: state.username,
+    details: state.details, review: state.review, photoId: state.photoId,
+    status: "pending", createdAt: Date.now(),
+  };
+  db.successStories[id] = story;
+  try {
+    if (story.photoId) await api.sendPhoto(ADMIN_CHAT_ID, story.photoId, { caption: `📷 Фото до історії #${id}` });
+    const who = `👤 ${esc(story.name)}${story.username ? ` (@${esc(story.username)})` : ""} · ID <code>${userId}</code>`;
+    const body = `🎉 <b>Нова історія успішної угоди #${id}</b>\n\n🏠 ${esc(story.details)}\n\n💬 ${esc(story.review)}\n\n${who}`;
+    const kb = new InlineKeyboard()
+      .text("✅ Опублікувати в боті", `success:approve:${id}`)
+      .text("❌ Відхилити", `success:reject:${id}`);
+    await api.sendMessage(ADMIN_CHAT_ID, body, { parse_mode: "HTML", reply_markup: kb });
+    successSessions.delete(userId);
+    saveDb();
+    await api.sendMessage(userId, "✅ Дякуємо! Історію передано адміністратору на перевірку. Після підтвердження вона з’явиться в розділі «Успішні угоди».", { reply_markup: menuKb() });
+  } catch (e) {
+    delete db.successStories[id];
+    console.error("submitSuccessStory:", e.message);
+    await api.sendMessage(userId, "Не вдалося надіслати історію. Спробуйте ще раз пізніше.");
+  }
+}
+
+async function showSuccessStories(api, chatId) {
+  const stories = Object.values(db.successStories || {})
+    .filter((x) => x.status === "approved")
+    .sort((a, b) => (b.approvedAt || 0) - (a.approvedAt || 0))
+    .slice(0, 10);
+  if (!stories.length) {
+    await api.sendMessage(chatId, "🎉 Поки що немає опублікованих історій. Будьте першими — натисніть «🏡 Я знайшов житло»!", { reply_markup: menuKb() });
+    return;
+  }
+  await api.sendMessage(chatId, "🎉 <b>Успішні угоди</b>\n\nРеальні історії людей, які знайшли житло через наші оголошення:", { parse_mode: "HTML" });
+  for (const story of stories) {
+    if (story.photoId) await api.sendPhoto(chatId, story.photoId).catch((e) => console.error("story photo:", e.message));
+    const who = story.username ? `@${esc(story.username)}` : esc(story.name || "Клієнт");
+    await api.sendMessage(chatId, `🏡 <b>${esc(story.details)}</b>\n\n💬 «${esc(story.review)}»\n\n— ${who}`, { parse_mode: "HTML" });
+  }
+  await api.sendMessage(chatId, "Хочете поділитися своєю історією?", {
+    reply_markup: new InlineKeyboard().text("🏡 Я знайшов житло", "success:new").row().text("⬅️ Головне меню", "success:home")
+  });
+}
+
+bot.callbackQuery("success:new", async (ctx) => {
+  await safeAnswerCallback(ctx);
+  if (ctx.chat.type !== "private") return;
+  await startSuccessFlow(ctx);
+});
+bot.callbackQuery("success:list", async (ctx) => {
+  await safeAnswerCallback(ctx);
+  await showSuccessStories(ctx.api, ctx.chat.id);
+});
+bot.callbackQuery("success:home", async (ctx) => {
+  await safeAnswerCallback(ctx);
+  await ctx.reply("Головне меню 👇", { reply_markup: menuKb() });
+});
+bot.callbackQuery("success:cancel", async (ctx) => {
+  await safeAnswerCallback(ctx);
+  successSessions.delete(ctx.from.id);
+  saveDb();
+  await ctx.reply("Форму скасовано.", { reply_markup: menuKb() });
+});
+bot.callbackQuery("success:skipphoto", async (ctx) => {
+  await safeAnswerCallback(ctx);
+  const state = successSessions.get(ctx.from.id);
+  if (!state || state.step !== "photo") return;
+  await submitSuccessStory(ctx.api, ctx.from.id, state);
+});
+bot.callbackQuery(/^success:(approve|reject):([A-F0-9]+)$/, async (ctx) => {
+  if (!ADMIN_CHAT_ID || ctx.chat?.id !== ADMIN_CHAT_ID) return safeAnswerCallback(ctx);
+  const [, action, id] = ctx.match;
+  const story = db.successStories[id];
+  if (!story || story.status !== "pending") return safeAnswerCallback(ctx, { text: "Цю історію вже опрацьовано.", show_alert: true });
+  if (action === "approve") {
+    story.status = "approved";
+    story.approvedAt = Date.now();
+    await safeAnswerCallback(ctx, { text: "Історію опубліковано в боті!" });
+    await ctx.editMessageReplyMarkup({ reply_markup: new InlineKeyboard().text("✅ Опубліковано", "noop") });
+    await safeSend(ctx.api, story.userId, "🎉 Вашу історію підтверджено! Вона вже доступна в розділі «Успішні угоди».");
+  } else {
+    story.status = "rejected";
+    await safeAnswerCallback(ctx, { text: "Історію відхилено." });
+    await ctx.editMessageReplyMarkup({ reply_markup: new InlineKeyboard().text("❌ Відхилено", "noop") });
+    await safeSend(ctx.api, story.userId, "Дякуємо за історію! На жаль, цього разу її не вдалося опублікувати.");
+  }
+  saveDb();
 });
 
 /* ============ Адмін-чат ============ */
