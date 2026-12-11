@@ -437,9 +437,7 @@ const menuKb = () =>
     .row()
     .text(`📝 Подати оголошення · ${fmtNum(POST_PRICE)} грн`, "begin")
     .row()
-    .text(`🔎 Шукати житло · ${fmtNum(SEARCH_PRICE)} грн`, "search")
-    .row()
-    .text("🎉 Успішні угоди", "success:list");
+    .text(`🔎 Шукати житло · ${fmtNum(SEARCH_PRICE)} грн`, "search");
 
 /* ============ Показ кроків ============ */
 async function clearKb(ctx, ids) {
