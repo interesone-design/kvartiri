@@ -433,13 +433,13 @@ function formatCriteria(c) {
 
 const menuKb = () =>
   new InlineKeyboard()
+    .text("🏡 Я знайшов житло", "success:new")
+    .row()
     .text(`📝 Подати оголошення · ${fmtNum(POST_PRICE)} грн`, "begin")
     .row()
     .text(`🔎 Шукати житло · ${fmtNum(SEARCH_PRICE)} грн`, "search")
     .row()
-    .text("🎉 Успішні угоди", "success:list")
-    .row()
-    .text("🏡 Я знайшов житло", "success:new");
+    .text("🎉 Успішні угоди", "success:list");
 
 /* ============ Показ кроків ============ */
 async function clearKb(ctx, ids) {
